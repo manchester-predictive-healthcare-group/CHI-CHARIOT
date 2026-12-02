@@ -1,0 +1,108 @@
+---
+title: "Simulation 1A (large sample)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+params:
+  project_dir: "PATH/TO/ROOT"
+---
+
+<style>
+.main-container img {
+  width: 100%;
+  height: auto;
+}
+</style>
+
+```{r setup, include=FALSE}
+### Read the prepared image metadata and metric tables.
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = TRUE, out.width = "100%")
+report <- readRDS(file.path(params$project_dir, "data/results_main_large_prepared.rds"))
+
+### Use the compressed copies of the saved figures.
+for (i in seq_along(report$plots)){
+  report$plots[[i]]$file <- sub("^figures/", "figures_compressed/", report$plots[[i]]$file)
+}
+```
+
+We present results from all large sample scenarios for simulation 1. As in Figures in the main manuscript, rows represent outcome DGMs and columns represent prediction-model specifications.
+
+```{r present-results, results='asis'}
+### Present each section using saved images, without building or rendering ggplots.
+for (section_name in union("Reference settings", unique(report$selected$section))){
+  
+  cat("\n\n# ", section_name, "\n\n", sep = "")
+  plot_ids <- which(vapply(report$plots, function(x) x$section == section_name, logical(1)))
+  ### Insert each PNG directly as Markdown; Pandoc handles the existing image.
+  for (i in plot_ids){
+    image_file <- normalizePath(file.path(params$project_dir, report$plots[[i]]$file), winslash = "/", mustWork = TRUE)
+    cat("\n\n## ", report$plots[[i]]$caption, "\n\n", sep = "")
+    cat('<img src="', image_file, '" style="width:100%; height:auto;">\n\n', sep = "")
+  }
+  
+  ### Select the saved metric estimates.
+  table_data <- dplyr::filter(report$metrics, section == section_name)
+  ### Order and format
+  table_data <- dplyr::arrange(table_data, contrast, DGM.cens, DGM.y, model, metric, method) |>
+    dplyr::mutate(
+      model = dplyr::recode(
+        model,
+        `1` = "Model-SL",
+        `2` = "Model-ML",
+        `3` = "Model-flex"
+      ),
+      DGM.y = dplyr::recode(
+        DGM.y,
+        `1` = "O-SL",
+        `2` = "O-ML",
+        `3` = "O-poly"
+      ),
+      DGM.cens = dplyr::recode(
+        DGM.cens,
+        `1` = "C-R",
+        `2` = "C-SL",
+        `3` = "C-ML",
+        `4` = "C-poly"
+      ),
+      contrast = dplyr::recode(
+        contrast,
+        `Dependence 1` = "Dependence",
+      )
+    ) |>
+    dplyr::select("Scenario" = contrast,
+                  "C-DGM" = DGM.cens,
+                  "O-DGM" = DGM.y,
+                  "Model" = model,
+                  "Metric" = metric,
+                  "Method" = method,
+                  "Estimate" = estimate) |>
+    dplyr::filter(Metric %in% c("ICBI", "CB90")) |>
+    tidyr::pivot_wider(names_from = Method, values_from = Estimate)
+  
+  ### Present the table without recomputing simulation summaries.
+  cat("\n\n## ICBI and CB90\n\n")
+  
+  ### Format the results as a compact striped HTML table.
+  table_html <- knitr::kable(
+    table_data,
+    format = "html",
+    digits = 3,
+    row.names = FALSE,
+    align = rep("c", ncol(table_data))
+  ) |>
+    kableExtra::kable_styling(
+      bootstrap_options = c("striped", "hover", "condensed"),
+      full_width = TRUE,
+      position = "left",
+      font_size = 12
+    ) |>
+    kableExtra::row_spec(0, bold = TRUE, background = "#E6E6E6") |>
+    kableExtra::column_spec(1, bold = TRUE)
+  
+  cat(as.character(table_html), "\n")
+}
+```
+
+

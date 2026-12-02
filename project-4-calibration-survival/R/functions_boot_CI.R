@@ -22,7 +22,7 @@ boot_func_for_CI_ph <- function(data, indices, fit, bhaz, t, nk, pred.plot.range
   ### Create bootstrapped data
   data.b <- data[indices, ]
   
-  ### Assess calibration of model in original dataset using existing function
+  ### Estimate calibration in the bootstrap sample using the original fitted prediction model.
   calib_object <- est_calib_ph(data = data.b, 
                                fit = fit, 
                                bhaz = bhaz, 
@@ -31,7 +31,7 @@ boot_func_for_CI_ph <- function(data, indices, fit, bhaz, t, nk, pred.plot.range
                                pred.plot.range = pred.plot.range)
   
   ### Extract the plot data which is of interest (predicted observed values)
-  pred.obs <- calib_object[["plot"]]$data$pred.obs
+  pred.obs <- calib_object[["calib_data_plot"]]$pred.obs
   
   ### Return
   return(pred.obs)
@@ -47,7 +47,7 @@ boot_func_for_CI_pv <- function(data, indices, fit, bhaz, t, nk, split.n.groups,
   ### Create bootstrapped data
   data.b <- data[indices, ]
   
-  ### Assess calibration of model in original dataset using existing function
+  ### Estimate calibration in the bootstrap sample using the original fitted prediction model.
   calib_object <- est_calib_pv(data = data.b, 
                                fit  = fit,
                                bhaz = bhaz, 
@@ -58,7 +58,7 @@ boot_func_for_CI_pv <- function(data, indices, fit, bhaz, t, nk, split.n.groups,
                                pred.plot.range = pred.plot.range)
   
   ### Extract the plot data which is of interest (predicted observed values)
-  pred.obs <- calib_object[["plot"]]$data$pred.obs
+  pred.obs <- calib_object[["calib_data_plot"]]$pred.obs
   
   ### Return
   return(pred.obs)
@@ -84,7 +84,7 @@ boot_func_for_CI_pv_ipcw <- function(data, indices, fit, bhaz, t, nk, ipcw.formu
                                     eventglm.pv.method = "binder")
   
   ### Extract the plot data which is of interest (predicted observed values)
-  pred.obs <- calib_object[["plot"]]$data$pred.obs
+  pred.obs <- calib_object[["calib_data_plot"]]$pred.obs
   
   ### Return
   return(pred.obs)
@@ -99,6 +99,9 @@ boot_func_for_CI_ipcw <- function(data, indices, fit, bhaz, t, nk, ipcw.formula,
   ### Create bootstrapped data
   data.b <- data[indices, ]
   
+  ### Give each resampled row a unique ID for merging the censoring weights
+  data.b$id <- seq_len(nrow(data.b))
+  
   ### Assess calibration of model in original dataset using existing function
   calib_object <- est_calib_ipcw(data = data.b,
                                  fit  = fit, 
@@ -109,7 +112,7 @@ boot_func_for_CI_ipcw <- function(data, indices, fit, bhaz, t, nk, ipcw.formula,
                                  pred.plot.range = pred.plot.range)
   
   ### Extract the plot data which is of interest (predicted observed values)
-  pred.obs <- calib_object[["plot"]]$data$pred.obs
+  pred.obs <- calib_object[["calib_data_plot"]]$pred.obs
   
   ### Return
   return(pred.obs)
@@ -132,29 +135,6 @@ est_calib_CI_boot_wrapper <- function(calib.method = c("ph", "pv", "pv_ipcw", "i
                                       ipcw.formula, 
                                       CI, 
                                       R.boot){
-  
-  # calib.method = "ph" 
-  # data = dat.valid
-  # fit = fit1
-  # bhaz = bhaz1
-  # t = t.eval
-  # nk = 3 
-  # pred.plot.range = pred.plot.range
-  # CI = 95
-  # R.boot = 10
-  
-  # ### Get the survival probabilities
-  # if (is.null(surv)){
-  #   data$surv <- as.numeric(est_surv(newdata = data, fit = fit, bhaz = bhaz, t = t))
-  # } else {
-  #   data$surv <- as.numeric(surv)
-  # }
-  # 
-  # ### Add complementary log-log of predicted survival probabilities to data
-  # data$pred <- 1 - data$surv
-  # data$cloglog <- log(-log(data$surv))
-  # ### Add log of follow-up time to data
-  # data$fup_py <- log(data$time)
   
   ### Match.arg
   calib.method <- match.arg(calib.method)
@@ -200,17 +180,6 @@ est_calib_CI_boot_wrapper <- function(calib.method = c("ph", "pv", "pv_ipcw", "i
                           "pred.obs.mean" =  pred.obs.mean,
                           "pred.obs.lower" = pred.obs.lower, 
                           "pred.obs.upper" = pred.obs.upper)
-  
-  # ### Create plot
-  # plot <- ggplot2::ggplot(data = plot.data) +
-  #   ggplot2::geom_line(ggplot2::aes(x = pred, y = pred.obs), color = "red") +
-  #   ggplot2::geom_abline(slope = 1, intercept = 0, lty = "dashed") + 
-  #   ggplot2::ggtitle(calib.method) + 
-  #   ggplot2::xlab("Predicted risk") + ggplot2::ylab("Predicted-observed risk")
-  
-  # ### Create output.object
-  # output.object <- list("plot" = plot,
-  #                       "plotdata" = plot.data)
   
   return(plot.data)
   

@@ -1,0 +1,104 @@
+---
+title: "Simulation 2A (large sample)"
+output:
+  html_document:
+    toc: true
+    toc_depth: 4
+    number_sections: true
+params:
+  project_dir: "PATH/TO/ROOT"
+---
+
+<style>
+.main-container img {
+  width: 100%;
+  height: auto;
+}
+</style>
+
+```{r setup, include=FALSE}
+### Read prepared PNG metadata and metric summaries.
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = TRUE, out.width = "100%")
+report <- readRDS(file.path(params$project_dir, "data/results_extended_large_prepared.rds"))
+```
+
+We present results from all large sample scenarios for simulation 2. As in Figures in the main manuscript, rows show the true DGM functional form: linear, nonlinear, interactions, and nonlinear plus interactions. Columns show the fitted linear main-effects model: omission of strong, medium or weak predictors, or inclusion of all predictors.
+
+```{r present-results, results='asis'}
+### Present sections by event proportion, censoring proportion and censoring multiplier.
+for (event_value in sort(unique(report$selected$event_prop))){
+  cat("\n\n# Event proportion = ", event_value, "\n\n", sep = "")
+
+  for (censor_value in sort(unique(report$selected$censoring_prop))){
+    cat("\n\n## Censoring proportion = ", censor_value, "\n\n", sep = "")
+
+    for (multiplier_value in sort(unique(report$selected$cens_multiplier_value))){
+      cat("\n\n### Censoring multiplier = ", multiplier_value, "\n\n", sep = "")
+
+      for (rho_devel_value in sort(unique(report$selected$rho_devel))){
+          for (rho_valid_value in sort(unique(report$selected$rho_valid))){
+        cat("\n\n#### Development correlation = ", rho_devel_value,
+            "; validation correlation = ", rho_valid_value, "\n\n", sep = "")
+
+        plot_ids <- which(vapply(
+          report$plots,
+          function(x) {
+            x$event_prop == event_value &&
+              x$censoring_prop == censor_value &&
+              x$cens_multiplier_value == multiplier_value &&
+              x$corr_devel == match(rho_devel_value, c(0, 0.1, 0.25)) && x$corr_valid == match(rho_valid_value, c(0, 0.1, 0.25))
+          },
+          logical(1)
+        ))
+
+        for (i in plot_ids){
+          image_file <- normalizePath(
+            file.path(params$project_dir, report$plots[[i]]$file),
+            winslash = "/",
+            mustWork = TRUE
+          )
+          cat("![](<", image_file, ">)\n\n", sep = "")
+        }
+
+        table_data <- dplyr::filter(
+          report$metrics,
+          event_prop == event_value,
+          censoring_prop == censor_value,
+          cens_multiplier_value == multiplier_value,
+          rho_devel == rho_devel_value, rho_valid == rho_valid_value
+        ) |>
+          dplyr::arrange(dgp_form, model, metric, method) |>
+          dplyr::select("DGP form" = dgp_form_name,
+                        "Model" = model_name,
+                        "Metric" = metric,
+                        "Method" = method,
+                        "Estimate" = estimate) |>
+            dplyr::filter(Metric %in% c("ICBI", "CB90")) |>
+            tidyr::pivot_wider(names_from = Method, values_from = Estimate)
+
+        cat("\n\n##### ICBI and CB90\n\n")
+        table_html <- knitr::kable(
+          table_data,
+          format = "html",
+          digits = 3,
+          row.names = FALSE,
+          align = rep("c", ncol(table_data))
+        ) |>
+          kableExtra::kable_styling(
+            bootstrap_options = c("striped", "hover", "condensed"),
+            full_width = TRUE,
+            position = "left",
+            font_size = 12
+          ) |>
+          kableExtra::row_spec(0, bold = TRUE, background = "#E6E6E6") |>
+          kableExtra::column_spec(1, bold = TRUE)
+
+        cat(as.character(table_html), "\n")
+        }
+      }
+    }
+  }
+}
+```
+
+

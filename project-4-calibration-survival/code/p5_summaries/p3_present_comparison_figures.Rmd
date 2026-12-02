@@ -1,0 +1,46 @@
+---
+title: "Direct comparison figures for Simulations 1 and 2"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  project_dir: "PATH/TO/ROOT"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+report_file <- file.path(params$project_dir, "data/results_comparison_figures_prepared.rds")
+stopifnot(file.exists(report_file))
+report <- readRDS(report_file)
+```
+
+The intention of this supplementary data file is to allow the reader to more easily determine the impact of changing the input settings in either simulation 1 or simulation 2. We directly compare results when each input setting is changed one at a time, while all other input settings are kept at the reference values.
+
+# Simulation 1
+
+The Simulation 1 comparisons use the polynomial outcome and censoring mechanisms (O-poly and C-poly) and show all three prediction-model specifications (Model-SL, Model-ML and Model-flex). The reference settings use an evaluation time of 0.25, a coefficient magnitude of 0.3, administrative censoring at the evaluation time in the validation cohort, Cox proportional hazards prediction models, and no censoring in the development cohort. The sample-size comparison uses validation samples of 250, 500 and 1,000; the other comparisons vary one reference setting at a time and are shown for validation samples of 500 and 1,000,000.
+
+```{r simulation-1, results='asis'}
+plot_entries <- Filter(function(x) x$simulation == "Simulation 1", report$plots)
+for (entry in plot_entries){
+  cat("\n\n## ", entry$title, "\n\n", sep = "")
+  image_file <- normalizePath(file.path(params$project_dir, entry$file), winslash = "/", mustWork = TRUE)
+  cat("![](<", image_file, ">){width=100%}\n\n", sep = "")
+}
+```
+
+# Simulation 2
+
+We define the reference setting to be use the nonlinear-and-interactions DGM, outcome probability 0.25, latent censoring probability 0.50, censoring multiplier 0.5, development and validation predictor correlations of 0.1, and validation sample size 10,000. Each comparison changes one factor while retaining the remaining values, and all four fitted prediction models are shown.
+
+```{r simulation-2, results='asis'}
+plot_entries <- Filter(function(x) x$simulation == "Simulation 2", report$plots)
+for (entry in plot_entries){
+  cat("\n\n## ", entry$title, "\n\n", sep = "")
+  image_file <- normalizePath(file.path(params$project_dir, entry$file), winslash = "/", mustWork = TRUE)
+  cat("![](<", image_file, ">){width=100%}\n\n", sep = "")
+}
+```
+
+

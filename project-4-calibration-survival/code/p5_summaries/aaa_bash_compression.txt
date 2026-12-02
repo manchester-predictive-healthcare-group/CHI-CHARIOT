@@ -1,0 +1,12 @@
+bash <<'BASH'
+set -euo pipefail
+cd PATH/TO/ROOT
+
+# Make a full-resolution palette copy of each original PNG.
+while IFS= read -r -d '' source; do
+    destination="figures_compressed/${source#figures/}"
+    mkdir -p "$(dirname "$destination")"
+    convert "$source" -strip +dither -colors 256 \
+        -define png:compression-level=9 "PNG8:$destination"
+done < <(find figures -type f -iname '*.png' -print0)
+BASH

@@ -15,7 +15,7 @@ simulate_DGM <- function(m,
                          cens = TRUE){
   
   ### set seed
-  if (!is.null(set.seed)){
+  if (!is.null(seed)){
     set.seed(seed)
   }
   
@@ -32,8 +32,7 @@ simulate_DGM <- function(m,
                           maxt = 100) |>
     dplyr::rename(time = eventtime)
   
-  ### Add a censoring time
-  ### Simulate event times
+  ### Simulate censoring times.
   if (cens == TRUE){
     cens.times <- simsurv::simsurv(lambdas = lambda.cens, 
                                    gammas = gamma.cens,
@@ -76,72 +75,6 @@ simulate_DGM <- function(m,
   
 }
 
-
-###
-### DGM function for supplementary analyses, exploring how bias induced by unmeasured confounding differs
-### depending on the amount of covariance in the linear predictor.
-###
-simulate_DGM_supplementary <- function(m, 
-                                       cov,
-                                       lambda.y = 1, gamma.y = 1, lambda.cens = 1, gamma.cens = 1,
-                                       b.x1 = 0, b.x2 = 0, b.x3 = 0, b.x4 = 0, b.x5 = 0, b.x.cens = 0,
-                                       seed = NULL,
-                                       cens = TRUE){
-  
-  ### set seed
-  if (!is.null(set.seed)){
-    set.seed(seed)
-  }
-  
-  ### Simulate event times
-  dat <- simsurv::simsurv(lambdas = lambda.y, 
-                          gammas = gamma.y,
-                          betas = c(x1 = b.x1, x2 = b.x2, x3 = b.x3, x4 = b.x4, x5 = b.x5, x.cens = b.x.cens),
-                          x = cov,
-                          maxt = 100) |>
-    dplyr::rename(time = eventtime)
-  
-  ### Add a censoring time
-  ### Simulate event times
-  if (cens == TRUE){
-    cens.times <- simsurv::simsurv(lambdas = lambda.cens, 
-                                   gammas = gamma.cens,
-                                   betas = c(x.cens = b.x.cens),
-                                   x = cov)
-    
-    cens.times <- dplyr::rename(cens.times, cens_time = eventtime) |>
-      dplyr::select(-c(id,status))
-    
-    ### Combine with covariates and cens.times
-    dat <- cbind(dat, cov, cens.times)
-    
-    ### Apply censoring time to the event time data
-    dat <- dplyr::mutate(dat, 
-                         status = dplyr::case_when(cens_time < time ~ 0,
-                                                   TRUE ~ 1),
-                         time = dplyr::case_when(cens_time < time ~ cens_time,
-                                                 TRUE ~ time))
-    
-    ### Create a variable for censored or not censored 
-    ### (if an individual doesn't have an event, they are censored at end of follow up)
-    ### This will be used in the IPCW method
-    dat$cens_time <- dat$time
-    dat$cens_indicator <- 1 - dat$status
-  } else {
-    ### Add cens_time to be same as event time, and always uncensored
-    dat$cens_time <- dat$time
-    dat$cens_indicator <- 0
-    ### Combine with covariates
-    dat <- cbind(dat, cov)
-  }
-  
-  ### Calculate true linear predictor and add to dat (this will be used to calculating true risks in simulation)
-  dat$true.lp <- as.numeric(as.matrix(cov[,1:6]) %*% c(b.x1, b.x2, b.x3, b.x4, b.x5, b.x.cens))
-  dat$true.lp.cens <- as.numeric(as.matrix(cov[,6]) %*% c(b.x.cens))
-  
-  return(dat)
-  
-}
 
 ###########################################
 ###########################################
@@ -245,7 +178,13 @@ est_calib_mean_km <- function(data, fit, bhaz, t, surv = NULL){
 ###
 ### Assessing calibration using proportional hazards regression approach (graphical calibration curves, Austin et al)
 ###
-est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, nk = 4, pred.plot.range = NULL, plot = TRUE){
+est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, 
+                         select_knots = FALSE,  
+                         knot_candidates = c(3, 4, 5),  
+                         alpha_lrt = 0.05, 
+                         nk = 5,
+                         pred.plot.range = NULL, 
+                         plot = FALSE){
   
   ### Get the survival probabilities
   if (is.null(surv)){
@@ -257,16 +196,117 @@ est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, nk = 4, pred.plot.rang
   ### Add complementary log-log of predicted survival probabilities to data
   data$cloglog <- log(-log(data$surv))
   
+  ### ------------------------------------------------------------------
+  ### Data-driven knot selection for the RCS calibration model
+  ###
+  ### Follows the procedure described by van Calster's group (e.g. the
+  ### clustered/meta-analytic calibration paper, and the CalibrationCurves
+  ### package docs): fit RCS calibration models with nk = 3, 4, 5, run a
+  ### likelihood ratio test between every pair of candidates, 
+  ### and pick the smallest nk that is not
+  ### significantly outperformed by any larger candidate.
+  ###
+  ### Note: RCS bases with different nk use different quantile-based knot locations, so the
+  ### candidate models are not strictly likelihood ratio tests for nested designs.
+  ### ------------------------------------------------------------------
+  if (select_knots) {
+    
+    knot_candidates <- sort(unique(knot_candidates))
+    
+    # Fit one Cox calibration model per candidate nk.
+    # Wrapped in tryCatch so that a convergence failure at one nk (e.g.
+    # from separation or a poorly populated region of cloglog) doesn't
+    # kill the whole selection step -- we just drop that candidate.
+    fits_by_nk <- list()
+    # cycle through knots
+    for (k in knot_candidates) {
+      fit_k <- tryCatch(
+        survival::coxph(
+          survival::Surv(time, status) ~ rms::rcs(cloglog, k),
+          data = data),
+        error = function(e) NULL
+      )
+      if (!is.null(fit_k) && !anyNA(coef(fit_k))) {
+        fits_by_nk[[as.character(k)]] <- fit_k
+      } else {
+        warning(sprintf("nk = %d failed to fit or has an NA coefficient; dropping from candidate set.", k))
+      }
+    }
+    
+    # List nk's that converged
+    available_nk <- as.integer(names(fits_by_nk))
+    
+    if (length(available_nk) == 0) {
+      stop("No candidate nk value produced a valid calibration model fit.")
+    } else if (length(available_nk) == 1) {
+      # Only one candidate survived -- nothing to compare, just use it
+      nk <- available_nk
+      message(sprintf("Only nk = %d converged; using it without an LRT comparison.", nk))
+    } else {
+      
+      # All pairwise comparisons among the surviving candidates.
+      pairs <- combn(available_nk, 2, simplify = FALSE)
+      
+      # Create table of comparisons
+      lrt_table <- do.call(rbind, lapply(pairs, function(p) {
+        k_small <- min(p)
+        k_large <- max(p)
+        fit_small <- fits_by_nk[[as.character(k_small)]]
+        fit_large <- fits_by_nk[[as.character(k_large)]]
+        
+        # loglik[2] = model (partial) log-likelihood at convergence;
+        lr_stat <- 2 * (fit_large$loglik[2] - fit_small$loglik[2])
+        df_diff <- length(coef(fit_large)) - length(coef(fit_small))
+        
+        # Guard against a negative LR stat (can happen with
+        # non-nested bases if the "larger" model happens to fit worse).
+        # A negative or zero stat just means the small model is at least
+        # as good, so treat it as trivially non-significant.
+        p_val <- if (lr_stat <= 0) 1 else pchisq(lr_stat, df = df_diff, lower.tail = FALSE)
+        
+        # Create table
+        data.frame(k_small = k_small, k_large = k_large,
+                   lr_stat = lr_stat, df = df_diff, p_value = p_val)
+      }))
+      
+      # Walk candidates from fewest to most knots. Accept the first one
+      # that is not significantly beaten by any larger candidate.
+      chosen_nk <- max(available_nk)  # fallback if every comparison is significant
+      for (k in sort(available_nk)) {
+        rows_where_k_is_smaller <- lrt_table$k_small == k
+        significantly_beaten <- any(lrt_table$p_value[rows_where_k_is_smaller] < alpha_lrt)
+        if (!significantly_beaten) {
+          chosen_nk <- k
+          break
+        }
+      }
+      
+      # Define nk
+      nk <- chosen_nk
+      message(sprintf("Selected nk = %d via all-pairs LRT (alpha = %.2f).", nk, alpha_lrt))
+      print(lrt_table)
+    }
+  } else {
+    ### Leave nk as-is
+  }
+  
+  ### Fit calibration model (uses the fixed `nk` argument, or the value
+  ### chosen above if select_knots = TRUE)
+  if (select_knots){
+    fit_calib <- fits_by_nk[[as.character(nk)]]
+  } else {
+    fit_calib <- survival::coxph(survival::Surv(time, status) ~ rms::rcs(cloglog, nk), data = data)
+  }
+  
   ### Fit calibration model
-  fit.calib <- survival::coxph(survival::Surv(time, status) ~ rms::rcs(cloglog, nk), data = data)
-  bhaz.calib <- survival::basehaz(fit.calib, centered = TRUE)
+  bhaz_calib <- survival::basehaz(fit_calib, centered = TRUE)
   
   ###
   ### Generate predicted observed values,
   ###
   
   ### Create a dataframe with the calibration data
-  pred.obs <- est_surv(newdata = data, fit = fit.calib, bhaz = bhaz.calib, t = t)
+  pred.obs <- est_surv(newdata = data, fit = fit_calib, bhaz = bhaz_calib, t = t)
   output.data <- data.frame("id" = data$id, "pred.obs" = 1 - pred.obs, "pred" = 1 - data$surv)
   
   ### Calculate ICI, E50 and E90
@@ -281,7 +321,7 @@ est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, nk = 4, pred.plot.rang
     tmp.data <- data.frame("pred" = pred.plot.range, cloglog = log(-log(1 - pred.plot.range)))
     
     ### Calculate predicted observed values over pred.plot.range
-    pred.obs <- 1 - est_surv(newdata = tmp.data, fit = fit.calib, bhaz = bhaz.calib, t = t)
+    pred.obs <- 1 - est_surv(newdata = tmp.data, fit = fit_calib, bhaz = bhaz_calib, t = t)
     
     ### Create plot data
     plot.data <- data.frame("pred.obs" = pred.obs, "pred" = tmp.data$pred)
@@ -314,6 +354,11 @@ est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, nk = 4, pred.plot.rang
                         "E90" = E90,
                         "calib_data" = output.data)
   
+  ### Add pred.plot.range plotting data if it was specified (otherwise, it's same as output.data) 
+  if (!is.null(pred.plot.range)){
+    output.object[["calib_data_plot"]] <- plot.data
+  }
+  
   return(output.object)
   
 }
@@ -328,15 +373,17 @@ est_calib_ph <- function(data, fit, bhaz, t, surv = NULL, nk = 4, pred.plot.rang
 ### Baseline hazard must have been fitted using basehaz(surv.obj, centered = TRUE).
 ### This is used to calculate weights for individuals who have an event, and therefore we need to calculate
 ### probability of being uncensored at the time they had their event.
-est_surv_eventtime <- function(newdata, bhaz, fit, eventtime, type = "coxph"){
+est_surv_eventtime <- function(newdata, bhaz = NULL, fit, eventtime, type = "coxph"){
   
   if (type == "coxph"){
     
-    ### Get lp
+    # Get lp
     lp <- predict(fit, newdata = newdata, type = "lp", reference = "sample")
     
-    ### Get bhaz specific for each patient at the time they had their event
-    bhaz.pat <- unlist(lapply(1:nrow(newdata), function(x) {bhaz$hazard[max(which(bhaz$time <= newdata[x, eventtime]))]}))
+    # Vectorised baseline hazard lookup using findInterval
+    pat_times <- as.numeric(newdata[[eventtime]])
+    idx       <- pmax(findInterval(pat_times, bhaz$time), 1L)
+    bhaz.pat  <- bhaz$hazard[idx]
     
     ### Get expected
     surv <- as.numeric(exp(-exp(lp)*bhaz.pat))
@@ -363,7 +410,7 @@ est_surv_eventtime <- function(newdata, bhaz, fit, eventtime, type = "coxph"){
 ### Note, this is same as est_surv_eventtime, but will estiamte survival probabilities at the minimum
 ### of the variable eventtime, or the numeric time t. This is used is est_calib_pv_eventglm
 ###
-est_surv_eventtime_or_t <- function(newdata, bhaz, fit, eventtime, t, type = "coxph"){
+est_surv_eventtime_or_t <- function(newdata, bhaz = NULL, fit, eventtime, t, type = "coxph"){
   
   if (type == "coxph"){
     
@@ -407,7 +454,7 @@ est_calib_ipcw <- function(data,
                            ipcw.formula, 
                            type = "coxph", 
                            pred.plot.range = NULL,
-                           plot = TRUE){
+                           plot = FALSE){
   
   # data = dat.valid
   # fit = fit1
@@ -505,6 +552,11 @@ est_calib_ipcw <- function(data,
                         "E90" = E90,
                         "calib_data" = output.data)
   
+  ### Add pred.plot.range plotting data if it was specified (otherwise, it's same as output.data) 
+  if (!is.null(pred.plot.range)){
+    output.object[["calib_data_plot"]] <- plot.data
+  }
+  
   ### Return
   return(output.object)
   
@@ -515,10 +567,8 @@ est_calib_ipcw <- function(data,
 ###
 est_ipcw <- function(data, t, cens.max.follow = NULL, cens.formula, type){
   
-  ### If there is informative censoring (i.e. all individuals censored after 11 years)
-  ### Don't want to model the effect of everybody becoming censored at the final follow up time,
-  ### so set these individuals to be uncensored at time point of interest.
-  ### This will not be used in the simulation, but can occur in real data so leaving in the functionality.
+  ### If administrative censoring occurs at a common maximum follow-up time,
+  ### avoid treating this as an event in the censoring model.
   if (!is.null(cens.max.follow)){
     data <- dplyr::mutate(data,
                           cens_indicator = dplyr::case_when(cens_time < cens.max.follow + 2 ~ cens_indicator,
@@ -555,12 +605,20 @@ est_ipcw <- function(data, t, cens.max.follow = NULL, cens.formula, type){
   obs.event.prior <- which(data$cens_time <= t & data$cens_indicator == 0)
   obs.censored.prior <- which(data$cens_time <= t & data$cens_indicator == 1)
   
-  ### Calculate weights for individuals who have events prior to time t
-  surv.event.prior <- est_surv_eventtime(newdata = data[obs.event.prior, ], 
-                                         bhaz = cens.bhaz, 
-                                         fit = cens.model, 
+  ### Estimate censoring survival at observed event times.
+  if (type == "coxph"){
+    surv.event.prior <- est_surv_eventtime(newdata = data[obs.event.prior, ],
+                                         bhaz = cens.bhaz,
+                                         fit = cens.model,
                                          eventtime = "cens_time",
                                          type = type)
+  } else if (type == "flexsurv"){
+    surv.event.prior <- est_surv_eventtime(newdata = data[obs.event.prior, ],
+                                         fit = cens.model,
+                                         eventtime = "cens_time",
+                                         type = type)
+  }
+
   
   ### Replace these values in dataset
   data$surv.cens[obs.event.prior] <- surv.event.prior
@@ -610,14 +668,12 @@ est_ipcw <- function(data, t, cens.max.follow = NULL, cens.formula, type){
 ###
 ### Write a function to estimate IPCW's that can be used to group individuals in the pseudo-value approach
 ### Note here: we do not want to estimate the weights at min(t, t_abs)
-### We are just interested in the probability of being censored assuming individuals are followed up for the same amount of time
+### We estimate the probability of remaining uncensored at the common evaluation time.
 ###
 est_ipcw_pv <- function(data, t, cens.max.follow = NULL, cens.formula, type){
   
-  ### If there is informative censoring (i.e. all individuals censored after 11 years)
-  ### Don't want to model the effect of everybody becoming censored at the final follow up time,
-  ### so set these individuals to be uncensored at time point of interest.
-  ### This will not be used in the simulation, but can occur in real data so leaving in the functionality.
+  ### If administrative censoring occurs at a common maximum follow-up time,
+  ### avoid treating this as an event in the censoring model.
   if (!is.null(cens.max.follow)){
     data <- dplyr::mutate(data,
                           cens_indicator = dplyr::case_when(cens_time < cens.max.follow + 2 ~ cens_indicator,
@@ -708,20 +764,7 @@ est_calib_pv <- function(data, fit, bhaz, t, surv = NULL, nk = 4, split.n.groups
                          group.by = c("predrisk", "ipcw"), 
                          ipcw.cens.max.follow = NULL, ipcw.formula = NULL, ipcw.type = "coxph",
                          rolling = FALSE, rolling_window_size = 0.05, rolling_window_min_n = 20,
-                         group.var = NULL, pred.plot.range = NULL, plot = TRUE){
-  
-  # data = dat.valid
-  # fit  = fit1
-  # bhaz = bhaz1
-  # t = t.eval
-  # nk = 5
-  # split.n.groups = 25
-  # surv <- NULL
-  # group.var = NULL
-  # group.by = "ipcw"
-  # ipcw.cens.max.follow = 0.5
-  # ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)")
-  # ipcw.type = "coxph"
+                         group.var = NULL, pred.plot.range = NULL, plot = FALSE){
   
   ### Create internal id
   ### This will be required when bootstrapping, as using patient ID's from the data will create issues when
@@ -741,7 +784,7 @@ est_calib_pv <- function(data, fit, bhaz, t, surv = NULL, nk = 4, split.n.groups
   ### Add predicted risk
   data$pred <- 1 - data$surv
   
-  ### Split continuously if group.var is null
+  ### Divide individuals into groups for pseudo-value estimation when rolling is FALSE.
   if (rolling == FALSE){
     if (is.null(group.var)){
       ### Split data by survival probabilities
@@ -762,23 +805,37 @@ est_calib_pv <- function(data, fit, bhaz, t, surv = NULL, nk = 4, split.n.groups
         data.pv.split <- split(data, 
                                cut(data$ipcw, 
                                    c(-Inf, quantile(data$ipcw, probs = 1:split.n.groups/split.n.groups))))
-        ### Not uncommon for the final few groups to have no events
-        ### Want to combine these, until the final group has an event
-        ## Set counting variables
-        split.n.groups.ticker <- split.n.groups
-        n.events.final.group <- sum(data.pv.split[[split.n.groups.ticker]]$status)
-        ## Create loop
-        while(n.events.final.group <= 0){
-          
-          ## Reduce ticker by 1
-          split.n.groups.ticker <- split.n.groups.ticker - 1
-          ## combine final two groups
-          data.pv.split[[split.n.groups.ticker]] <- rbind(data.pv.split[[split.n.groups.ticker]], data.pv.split[[split.n.groups.ticker+1]])
-          ## Remove final group
-          data.pv.split <- data.pv.split[-(split.n.groups.ticker+1)]
-          ## Calculate n events
-          n.events.final.group <- sum(data.pv.split[[split.n.groups.ticker]]$status)
-        }
+        
+      }
+    }
+    
+    ### Not uncommon for groups to have no events
+    ### Groups are ordered by predicted survival probability or IPCW, depending on group.by.
+    ### Merge adjacent groups when fewer than 10 events occur by the evaluation time.
+    
+    ### Merge adjacent predicted-risk groups if less than 10 events by time t
+    n.events <- function(x){
+      sum(x$status == 1 & x$time <= t, na.rm = TRUE)
+    }
+    
+    if (n.events(data) < 10){
+      stop("Less than 10 events by t in the validation dataset")
+    }
+    
+    while (length(data.pv.split) > 1 &&
+           any(vapply(data.pv.split, n.events, integer(1)) < 10)){
+      
+      ### Take the first group with fewer than 10 events
+      i <- which(vapply(data.pv.split, n.events, integer(1)) < 10)[1]
+      
+      ### Merge into the preceding group, or the next group if i is first
+      if (i == 1){
+        data.pv.split[[2]] <- rbind(data.pv.split[[1]], data.pv.split[[2]])
+        data.pv.split <- data.pv.split[-1]
+      } else {
+        data.pv.split[[i - 1]] <- rbind(data.pv.split[[i - 1]],
+                                        data.pv.split[[i]])
+        data.pv.split <- data.pv.split[-i]
       }
     }
     
@@ -885,12 +942,17 @@ est_calib_pv <- function(data, fit, bhaz, t, surv = NULL, nk = 4, split.n.groups
                         "ICI" = ICI,
                         "E50" = E50,
                         "E90" = E90,
-                        "calib_data" = output.data)
+                        "calib_data" = output.data,
+                        "n_groups" = if (rolling == FALSE) length(data.pv.split) else NA_integer_)
+  
+  ### Add pred.plot.range plotting data if it was specified (otherwise, it's same as output.data) 
+  if (!is.null(pred.plot.range)){
+    output.object[["calib_data_plot"]] <- plot.data
+  }
   
   return(output.object)
   
 }
-
 
 ###
 ### Function to estimate calibration curve using pseudo-values with inverse probability of censoring weights,
@@ -915,7 +977,7 @@ est_calib_pv <- function(data, fit, bhaz, t, surv = NULL, nk = 4, split.n.groups
 est_calib_pv_ipcw <- function(data, fit, bhaz, t, surv = NULL, nk = 4,
                               ipcw.formula = NULL,
                               eventglm.pv.method = "binder",
-                              pred.plot.range = NULL, plot = TRUE,
+                              pred.plot.range = NULL, plot = FALSE,
                               use.logit = FALSE){
   
   # data = dat.valid
@@ -953,10 +1015,10 @@ est_calib_pv_ipcw <- function(data, fit, bhaz, t, surv = NULL, nk = 4,
   ###
   
   ###
-  ### Assign variable names to match those for the input parameters for eventglm::psudo_coxph
+  ### Assign variable names to match those for the input parameters for eventglm::psuedo_coxph
   ###
   formula = "Surv(time, status) ~ 1" #NB the formula argument is irrelevant as we are just estimating the pseudo-values
-  time = t.eval
+  time = t
   cause = 1
   type = "cuminc"
   formula.censoring = paste("~", strsplit(as.character(ipcw.formula), "~")[[3]], sep = " ")
@@ -1104,6 +1166,13 @@ est_calib_pv_ipcw <- function(data, fit, bhaz, t, surv = NULL, nk = 4,
                         "E50" = E50,
                         "E90" = E90,
                         "calib_data" = output.data)
+  
+  ### Add pred.plot.range plotting data if it was specified (otherwise, it's same as output.data) 
+  if (!is.null(pred.plot.range)){
+    output.object[["calib_data_plot"]] <- plot.data
+  }
+  
+  ### Return
   return(output.object)
   
 }
@@ -1220,6 +1289,13 @@ est_calib_pv_ipcw_eventglm <- function(data, fit, bhaz, t, surv = NULL, nk = 4,
                         "E50" = E50,
                         "E90" = E90,
                         "calib_data" = output.data)
+  
+  ### Add pred.plot.range plotting data if it was specified (otherwise, it's same as output.data) 
+  if (!is.null(pred.plot.range)){
+    output.object[["calib_data_plot"]] <- plot.data
+  }
+  
+  ### Return
   return(output.object)
   
 }
@@ -1261,6 +1337,9 @@ est_calib_true <- function(data, fit, bhaz, t, surv = NULL, true.lp, cumhaz.t, n
                          "true.surv" = true.surv, "est.surv" = surv,
                          "true.pred" = 1 - true.surv, "est.pred" = 1 - surv)
   
+  ### Fix boundaries issues
+  true.dat$est.pred <- pmin(pmax(true.dat$est.pred, 0.00001), 0.99999)
+  
   ### Transform est.surv onto logit scale
   true.dat$est.pred.logit <- log(true.dat$est.pred/(1-true.dat$est.pred))
   
@@ -1268,7 +1347,9 @@ est_calib_true <- function(data, fit, bhaz, t, surv = NULL, true.lp, cumhaz.t, n
   calib.model.true <- stats::glm(true.pred ~ rms::rcs(est.pred.logit, nk), 
                                  data = true.dat, 
                                  family = stats::gaussian(link = "logit"),
-                                 start = rep(0,nk))
+                                 start = rep(0,nk),
+                                 x = FALSE, y = FALSE,
+                                 model = FALSE)
   
   ### Estimate predict observed values, add to true.dat, and select variables for output
   true.dat$pred.obs.true <- predict(calib.model.true, newdata = true.dat, type = "response")
@@ -1276,7 +1357,16 @@ est_calib_true <- function(data, fit, bhaz, t, surv = NULL, true.lp, cumhaz.t, n
   true.dat <- dplyr::select(true.dat, id, pred.obs.true, est.pred, Calibration) |>
     dplyr::rename(pred.obs = pred.obs.true, pred = est.pred)
   
-  return(true.dat)
+  ### Remove references to the functions local workspace
+  attr(calib.model.true$formula, ".Environment") <- baseenv()
+  attr(calib.model.true$terms, ".Environment") <- baseenv()
+  
+  ### Create output object, including the saved model, and true.dat
+  ### The saved model is required to estimate true calibration curves over the set of
+  ### predicted risks in a given simulation iteration, so we can calculate the ICBI
+  output.object <- list("true.dat" = true.dat, "calib.model.true" = calib.model.true)
+  
+  return(output.object)
   
 }
 
@@ -1399,7 +1489,7 @@ add_CI_ce <- function(calib.object, calib.ci){
   plot.data <- dplyr::select(plot.data, pred, pred.obs, plotnum, ltynum)
   calib.ci <- dplyr::select(calib.ci, pred, pred.obs, plotnum, ltynum)
   
-  ### Add true calibration curve
+  ### Combine the estimated calibration curve and its confidence limits.
   plot.data <- rbind(plot.data, calib.ci)
   
   ### Create plot
@@ -1414,263 +1504,415 @@ add_CI_ce <- function(calib.object, calib.ci){
   return(calib.object)
   
 }
-#######################################
-#######################################
-### Functions to run the simulation ###
-#######################################
-#######################################
+
 
 ###
-### Write a function to run the simulation for model 1
-### Model 1: Adjust for x1 only
+### Function to run the Monte Carlo Simulation over n.iter iterations
+###
+### 1) Assigns model formula
+### 2) Fits prediction model to development data
+### 3) For each iteration:
+### 4) Simulates a validation dataset
+### 5) Estimates calibration curves using each method
+### 6) Gets ICI/E50/E90 for each method
+### 7) Adds to output object
+###
 ### Note that the cumulative hazard at time t is an argument, which is used to estimate the true risks
 ### This might change from DGM to DGM, and hence is a separate argument. cumhaz.t should correspond to the value of t.eval,
 ### and the DGM used to generate the data.
 ### 
-run_sim_large_sample <- function(dat.devel, dat.valid, t.eval, cumhaz.t, t.cens = TRUE, model, nk.fit = 5, 
-                                 methods = c("ph", "pv.predrisk", "pv.binder", "ipcw.x1", "ipcw.flex")){
+### Note that sim.type = "standard" runs the simulation inline with the main simulation from the manuscript.
+### Peer review requested more predictors, and correlation between predictors. For this, we specify sim.type = "extended"
+run_sim_mc <- function(dat.devel, t.eval, cumhaz.t = NULL, t.cens = TRUE, model, model.type, nk.fit = 5, 
+                       methods = c("ph", "pv.predrisk", "pv.binder", "ipcw.x1", "ipcw.flex"),
+                       m.valid,
+                       nk.valid = 5,
+                       n.iter = 1000,
+                       sim.type = "standard",
+                       cutoff.value = 3,
+                       calib.model.true){
   
-  # dat.devel = datC11
-  # dat.valid = datC11
-  # t.eval = 0.5
-  # cumhaz.t = 0.5
-  # R.boot = 20
-  # plotname = "DGM1_C11"
-  
-  ### Assign the model formula
-  if (model == 1){
-    formula.rhs <- "x1"
-  } else if (model == 2){
-    formula.rhs <- "x1 + x2 + x3"
-  } else if (model == 3){
-    formula.rhs <- "rms::rcs(x1,nk.fit) + rms::rcs(x2,nk.fit) + rms::rcs(x3,nk.fit)"
-  } else if (model == "supplementary"){
-    formula.rhs <- "x1 + x2 + x3 + x4 + x5"
+  ### Apply cut-off, to stop individuals with massive observed follow-up times, which cause errors.
+  ### Default of 3 is approx 12 times or 6 times bigger than event time of interest (non-extended simulation), so still well beyond follow-up.
+  ### Note, this is not the same as applying stopped cox, which censores at the event time itself.
+  if (!is.null(cutoff.value)){
+    after.cutoff <- dat.devel$time > cutoff.value
+    dat.devel$status[after.cutoff] <- 0
+    dat.devel$time[after.cutoff] <- cutoff.value
   }
   
-  ### Censor validation data at time t if specified
-  ### Some methods have had problems if not doing this
-  if (t.cens == TRUE){
-    dat.valid <- dplyr::mutate(dat.valid, 
-                               status = dplyr::case_when(time > t.eval ~ 0,
-                                                         TRUE ~ status),
-                               time = dplyr::case_when(time > t.eval ~ t.eval,
-                                                       TRUE ~ time))
+  ### Assign the model formula
+  if (sim.type == "standard"){
+    if (model == 1){
+      formula.rhs <- "x1"
+    } else if (model == 2){
+      formula.rhs <- "x1 + x2 + x3"
+    } else if (model == 3){
+      formula.rhs <- paste0("rms::rcs(x1,", nk.fit, ") + ", 
+                            "rms::rcs(x2,", nk.fit, ") + ", 
+                            "rms::rcs(x3,", nk.fit, ")")
+    } else if (model == "supplementary"){
+      formula.rhs <- "x1 + x2 + x3 + x4 + x5"
+    }
+  } else if (sim.type == "extended"){
+    if (model == 1){
+      formula.rhs <- paste("x", 8:20, sep = "", collapse = "+")
+    } else if (model == 2){
+      formula.rhs <- paste("x", c(1:7,15:20), sep = "", collapse = "+")
+    } else if (model == 3){
+      formula.rhs <- paste("x", 1:14, sep = "", collapse = "+")
+    } else if (model == 4){
+      formula.rhs <- paste("x", 1:20, sep = "", collapse = "+")
+    }
   }
   
   ### Fit a model
-  fit1 <- coxph(as.formula(paste("Surv(time, status) ~ ", formula.rhs, sep = "")), data = dat.devel)
-  bhaz1 <- basehaz(fit1, centered = TRUE)
-  
-  ### Estimate true calibration curve
-  calib.true <- est_calib_true(data = dat.valid, 
-                               fit = fit1,
-                               bhaz = bhaz1,
-                               t = t.eval,
-                               true.lp = dat.valid$true.lp, 
-                               cumhaz.t = cumhaz.t)
-  
-  ### Evaluate calibration of this model using each of the functions that have been written
-  ## Pseudo-value approach using eventglm
-  print(paste("START", Sys.time()))
-  
-  ## Proportional hazards approach
-  if ("ph" %in% methods){
-    calib.ph <- est_calib_ph(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5)
-    print(paste("PH DONE", Sys.time()))
+  if (model.type == 1){
+    fit1 <- coxph(as.formula(paste("Surv(time, status) ~ ", formula.rhs, sep = "")), data = dat.devel)
+    bhaz1 <- basehaz(fit1, centered = TRUE)
+  } else if (model.type == 2){
+    fit1 <- flexsurv::flexsurvreg(as.formula(paste("Surv(time, status) ~ ", formula.rhs, sep = "")), 
+                                  data = dat.devel,
+                                  dist = "Weibull")
+  } else if (model.type == 3){
+    ## Pseudo-value can go here if wanted
   }
   
-  ## Pseudo-value approach, grouped by predicted risk
-  if ("pv.predrisk" %in% methods){
-    calib.pv <- est_calib_pv(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5, split.n.groups = min(nrow(dat.valid)/500, 100),
-                             group.by = "predrisk")
-    print(paste("PV predrisk DONE", Sys.time()))
+  ### Estimate risks to get interval over which to plot curves
+  if (model.type == 1){
+    pred_devel <- 1 - as.numeric(est_surv(newdata = dat.devel, fit = fit1, bhaz = bhaz1, t = t.eval))
+  } else if (model.type == 2){
+    pred_devel <- 1 - as.numeric(predict(fit1, newdata = dat.devel, times = t.eval, type = "survival")$.pred_survival)
+  } else if (model.type == 3){
+    ## Pseudo-value can go here if wanted
   }
   
-  ## Pseudo-value approach using binder method (PV-IPCW from manuscript)
-  if ("pv.binder" %in% methods){
-    calib.pv.binder <- est_calib_pv_ipcw(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5, 
-                                         ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"),
-                                         eventglm.pv.method = "binder")
-    print(paste("PV BINDER DONE", Sys.time()))
-  }
-  
-  ## Pseudo-value approach with ipcw groupings
-  ## NB: Do not confuse with PV-IPCW from the manuscript (which is what pv.binder is)
-  ## This is a method we tried before discovering binder approach, which calculates pseudo-values within groups
-  ## ranked by IPCWs
-  # if ("pv.ipcw" %in% methods){
-  #   calib.pv.ipcw <- est_calib_pv(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5, split.n.groups = min(nrow(dat.valid)/500, 100),
-  #                                 group.by = "ipcw",
-  #                                 ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"),
-  #                                 ipcw.type = "coxph")
-  #   print(paste("PV IPCW DONE", Sys.time()))
-  # }
-  
-  ## IPCW approach
-  if ("ipcw.x1" %in% methods){
-    calib.ipcw.x1 <- est_calib_ipcw(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5,
-                                    ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ x1"))
-    print(paste("IPCW-x1 DONE", Sys.time()))
-  }
-  
-  ## IPCW-flexible approach
-  if ("ipcw.flex" %in% methods){
-    calib.ipcw.flex <- est_calib_ipcw(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5,
-                                      ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"))
-    print(paste("IPCW-flex DONE", Sys.time()))
-  }
-  
-  ### Create empty list
-  plot.data <- vector("list", 0)
-  
-  ### Add to list
-  if (exists("calib.pv")){plot.data <- append(plot.data,  list(dplyr::mutate(calib.pv[["plot"]]$data, "Calibration" = "PV")))}
-  if (exists("calib.pv.ipcw")){plot.data <- append(plot.data, list(dplyr::mutate(calib.pv.ipcw[["plot"]]$data, "Calibration" = "PV-ipcw")))}
-  if (exists("calib.pv.binder")){plot.data <- append(plot.data, list(dplyr::mutate(calib.pv.binder[["plot"]]$data, "Calibration" = "PV-binder")))}
-  if (exists("calib.ipcw.flex")){plot.data <- append(plot.data,  list(dplyr::mutate(calib.ipcw.flex[["plot"]]$data, "Calibration" = "IPCW-flex")))}
-  if (exists("calib.ipcw.x1")){plot.data <- append(plot.data, list(dplyr::mutate(calib.ipcw.x1[["plot"]]$data, "Calibration" = "IPCW-x1")))}
-  if (exists("calib.ph")){plot.data <- append(plot.data, list(dplyr::mutate(calib.ph[["plot"]]$data, "Calibration" = "PH")))}
-  print(str(plot.data))
-  ### rbind into a single dataset
-  plot.data <- do.call("rbind", plot.data)
-  print("PROGRESS")
-  
-  ### Add true calibration curve
-  plot.data <- rbind(plot.data, calib.true)
-  plot.data.reduced <- dplyr::group_by(plot.data, Calibration) |>
-    dplyr::slice_head(n = 1000) |>
-    as.data.frame()
-  
-  ### Create plot
-  plot <- ggplot2::ggplot(data = plot.data.reduced) +
-    ggplot2::geom_line(ggplot2::aes(x = pred, y = pred.obs, color = Calibration)) +
-    ggplot2::geom_point(ggplot2::aes(x = pred, y = pred.obs), col = grDevices::rgb(0,0,0,alpha=0) , data = subset(plot.data.reduced, Calibration == "true")) +
-    ggplot2::geom_abline(slope = 1, intercept = 0, lty = "dashed") +
-    ggplot2::xlab("Predicted risk") + ggplot2::ylab("Predicted-observed risk") +
-    ggplot2::theme(legend.position = "bottom") + 
-    ggplot2::theme(legend.title = ggplot2::element_blank()) +
-    ggplot2::guides(color = ggplot2::guide_legend(nrow = 1))
-  
-  ### Add marginal density function
-  plot <- ggExtra::ggMarginal(plot, type = "density", margins = "x", size = 6)
+  ### Fix boundaries issues
+  pred_devel <- pmin(pmax(pred_devel, 0.00001), 0.99999)
   
   ###
-  ### Extract ICI, E50 and E90
-  ###
+  ### Get range over which to estimate calibration curves (want this consistent across each iteration for calculating
+  ### variance in the calibration curves).
+  if (m.valid < 20000){
+    pred_range <- seq(from = as.numeric(quantile(pred_devel, 0.025)), 
+                      to = as.numeric(quantile(pred_devel, 0.975)), 
+                      length.out = 250)
+  } else {
+    pred_range <- seq(from = as.numeric(quantile(pred_devel, 0.01)), 
+                      to = as.numeric(quantile(pred_devel, 0.99)), 
+                      length.out = 250)
+  }
   
-  ### ICI
-  ### Create empty list
-  ICI <- vector("list", 0)
+  ### Create empty lists for storing output
+  plot.data.list <- vector("list", 0)
+  ICI.list <- vector("list", 0)
+  E50.list <- vector("list", 0)
+  E90.list <- vector("list", 0)
+  ICBI.list <- vector("list", 0)
+  CB50.list <- vector("list", 0)
+  CB90.list <- vector("list", 0)
   
-  ### Add to list
-  if (exists("calib.pv")){ICI <- append(ICI,  list(calib.ph[["ICI"]]))}
-  if (exists("calib.pv.ipcw")){ICI <- append(ICI, list(calib.pv.ipcw[["ICI"]]))}
-  if (exists("calib.pv.binder")){ICI <- append(ICI, list(calib.pv.binder[["ICI"]]))}
-  if (exists("calib.ipcw.flex")){ICI <- append(ICI,  list(calib.ipcw.flex[["ICI"]]))}
-  if (exists("calib.ipcw.x1")){ICI <- append(ICI, list(calib.ipcw.x1[["ICI"]]))}
-  if (exists("calib.ph")){ICI <- append(ICI, list(calib.ph[["ICI"]]))}
+  ### Helper function to calculate calibration-curve error metrics for one method
+  calculate_bias_metrics <- function(calib.data){
+    ### Extract predicted risks from calib.data
+    pred <- pmin(pmax(calib.data$pred, 0.00001), 0.99999)
+    ### Create data.frame, with logit of predicted risks
+    newdata.true <- data.frame(est.pred.logit = log(pred / (1 - pred)))
+    ### Get predicted-observed risks from the true calibration model, to give true calibration curve
+    ### in the validatiojn dataset
+    pred.obs.true <- as.numeric(predict(calib.model.true, newdata = newdata.true, type = "response"))
+    
+    ### Calculate absolute differences from the reference calibration curve
+    abs.diff <- abs(calib.data$pred.obs - pred.obs.true)
+    
+    ### Calculate the ICBI, CB50 and CB90
+    bias_object <- list("ICBI" = mean(abs.diff),
+                        "CB50" = stats::median(abs.diff),
+                        "CB90" = as.numeric(stats::quantile(abs.diff, probs = 0.9)))
+    
+    ### Return
+    return(bias_object)
+    
+  }
   
-  ### E50
-  ### Create empty list
-  E50 <- vector("list", 0)
-  
-  ### Add to list
-  if (exists("calib.pv")){E50 <- append(E50,  list(calib.ph[["E50"]]))}
-  if (exists("calib.pv.ipcw")){E50 <- append(E50, list(calib.pv.ipcw[["E50"]]))}
-  if (exists("calib.pv.binder")){E50 <- append(E50, list(calib.pv.binder[["E50"]]))}
-  if (exists("calib.ipcw.flex")){E50 <- append(E50,  list(calib.ipcw.flex[["E50"]]))}
-  if (exists("calib.ipcw.x1")){E50 <- append(E50, list(calib.ipcw.x1[["E50"]]))}
-  if (exists("calib.ph")){E50 <- append(E50, list(calib.ph[["E50"]]))}
-  
-  ### E90
-  ### Create empty list
-  E90 <- vector("list", 0)
-  
-  ### Add to list
-  if (exists("calib.pv")){E90 <- append(E90,  list(calib.ph[["E90"]]))}
-  if (exists("calib.pv.ipcw")){E90 <- append(E90, list(calib.pv.ipcw[["E90"]]))}
-  if (exists("calib.pv.binder")){E90 <- append(E90, list(calib.pv.binder[["E90"]]))}
-  if (exists("calib.ipcw.flex")){E90 <- append(E90,  list(calib.ipcw.flex[["E90"]]))}
-  if (exists("calib.ipcw.x1")){E90 <- append(E90, list(calib.ipcw.x1[["E90"]]))}
-  if (exists("calib.ph")){E90 <- append(E90, list(calib.ph[["E90"]]))}
+  ### Construct the complete censoring formula for the extended DGM
+	if (sim.type == "extended"){
+	  cens.terms <- paste0("x", 1:20)
+	  if (length(nonlinear_predictors) > 0){
+	    cens.terms <- c(cens.terms, paste0("I(x", nonlinear_predictors, "^2)"))
+	  }
+	  if (nrow(interaction_pairs) > 0){
+	    cens.terms <- c(cens.terms, paste0("x", interaction_pairs[, 1], ":x", interaction_pairs[, 2]))
+	  }
+	  ipcw.formula.extended <- as.formula(paste("Surv(cens_time, cens_indicator) ~", paste(cens.terms, collapse = " + ")))
+	}
+
+  ### Cycle through simulation iterations
+  for (iter in 1:n.iter){
+    
+    ### Update and set seed
+    print(paste("iter = ", iter, Sys.time()))
+    set.seed(iter)
+    
+    ### Simulate baseline covariates
+    if (sim.type == "standard"){
+      cov <- data.frame("x1" = rnorm(m.valid, 0, 1),
+                        "x2" = rnorm(m.valid, 0, 1),
+                        "x3" = rnorm(m.valid, 0, 1),
+                        "x4" = rnorm(m.valid, 0, 1))
+    }
+    
+    ### Simulate validation dataset
+    ### NB: all these inputs should be defined within the file where this function is ran: Either the betas (for sim.type = "standard),
+    ### or the object bisection_tuned_valid_cens
+    if (sim.type == "standard"){
+      dat.valid <- simulate_DGM(m = m.valid, cov = cov,
+                                lambda.y = 1, gamma.y = 1, lambda.cens = 1, gamma.cens = 1,
+                                b.x1 = b.x1, b.x2 = b.x2, b.x3 = b.x3, b.x2sq = b.x2sq, b.x3log = b.x3log, b.x4 = b.x4,
+                                b.cens.x1 = b.cens.x1, b.cens.x2 = b.cens.x2, b.cens.x3 = b.cens.x3, b.cens.x2sq = b.cens.x2sq, b.cens.x3log = b.cens.x3log, b.cens.x4 = b.cens.x4)
+    } else if (sim.type == "extended"){
+      dat.valid <- simulate_from_dgp_params(m.valid, bisection_tuned_valid_cens, keep_latent = TRUE)
+    }
+    
+    ### Apply cut-off, to stop individuals with massive observed follow-up times, which cause errors.
+    ### Default of 3 is approx 12 times or 6 times bigger than event time of interest. So still well beyond follow-up.
+    ### Note, this is not the same as applying stopped cox. Application of stopped cox directly follows
+    if (!is.null(cutoff.value)){
+      after.cutoff <- dat.valid$time > cutoff.value
+      dat.valid$status[after.cutoff] <- 0
+      dat.valid$time[after.cutoff] <- cutoff.value
+    }
+    
+    ### Censor validation data at time t if specified
+    ### Some methods have had problems if not doing this
+    if (t.cens == TRUE){
+      dat.valid <- dplyr::mutate(dat.valid, 
+                                 status = dplyr::case_when(time > t.eval ~ 0,
+                                                           TRUE ~ status),
+                                 time = dplyr::case_when(time > t.eval ~ t.eval,
+                                                         TRUE ~ time))
+    }
+    
+    ###
+    ### Estimate survival probabilities in the validation dataset
+    ###
+    if (model.type == 1){
+      surv_valid <- as.numeric(est_surv(newdata = dat.valid, fit = fit1, bhaz = bhaz1, t = t.eval))
+    } else if (model.type == 2){
+      surv_valid <- as.numeric(predict(fit1, newdata = dat.valid, times = t.eval, type = "survival")$.pred_survival)
+    } else if (model.type == 3){
+      ## Pseudo-value can go here if wanted
+    }
+    
+    ### Fix boundaries issues
+    surv_valid <- pmin(pmax(surv_valid, 0.00001), 0.99999)
+    
+    ###
+    ### Evaluate calibration of this model using each of the functions that have been written for each method
+    ###
+    
+    ## Proportional hazards approach
+    if ("ph" %in% methods){
+      calib.ph <- est_calib_ph(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid, pred.plot.range = pred_range)
+    }
+    
+    ## Pseudo-value approach, grouped by predicted risk
+    if ("pv.predrisk" %in% methods){
+      calib.pv <- est_calib_pv(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid, 
+                               split.n.groups = ifelse(m.valid < 20000, min(ceiling(nrow(dat.valid)/250), 10), 100), # for the large sample analysis we use 100 groups, small sample analysis is max 10
+                               group.by = "predrisk", 
+                               pred.plot.range = pred_range)
+    }
+    
+    ## Pseudo-value approach using binder method (PV-IPCW from manuscript)
+    if ("pv.binder" %in% methods){
+      if (sim.type == "standard"){
+        calib.pv.binder <- est_calib_pv_ipcw(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid, 
+                                             ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"),
+                                             eventglm.pv.method = "binder",
+                                             pred.plot.range = pred_range)
+      } else if (sim.type == "extended"){
+        calib.pv.binder <- est_calib_pv_ipcw(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid, 
+                                             ipcw.formula = ipcw.formula.extended,
+                                             eventglm.pv.method = "binder",
+                                             pred.plot.range = pred_range)
+      }
+    }
+    
+    ## Pseudo-value approach with ipcw groupings
+
+    ## This is a method which calculates pseudo-values within groups ranked by IPCWs, not used in manuscript.
+
+    # if ("pv.ipcw" %in% methods){
+    #   calib.pv.ipcw <- est_calib_pv(data = dat.valid, fit  = fit1, bhaz = bhaz1, t = t.eval, nk = 5, split.n.groups = min(nrow(dat.valid)/500, 100),
+    #                                 group.by = "ipcw",
+    #                                 ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"),
+    #                                 ipcw.type = "coxph")
+    # }
+    
+    ## IPCW approach
+    if ("ipcw.x1" %in% methods){
+      calib.ipcw.x1 <- est_calib_ipcw(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid,
+                                      ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ x1"), 
+                                      pred.plot.range = pred_range)
+    }
+    
+    ## IPCW-flexible approach
+    if ("ipcw.flex" %in% methods){
+      if (sim.type == "standard"){
+        calib.ipcw.flex <- est_calib_ipcw(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid,
+                                          ipcw.formula = as.formula("Surv(cens_time, cens_indicator) ~ rms::rcs(x1,5) + rms::rcs(x2,5) + rms::rcs(x3,5)"), 
+                                          pred.plot.range = pred_range)
+      } else if (sim.type == "extended"){
+        calib.ipcw.flex <- est_calib_ipcw(data = dat.valid, surv = surv_valid, t = t.eval, nk = nk.valid,
+                                          ipcw.formula = ipcw.formula.extended, 
+                                          pred.plot.range = pred_range)
+      }
+    }
+    
+    ###
+    ### Create plot data
+    ###
+    
+    ### Temporary list, to store and then combine plot data for different calibration methods
+    plot.data <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){plot.data <- append(plot.data,  list(dplyr::mutate(calib.pv[["calib_data_plot"]], "Calibration" = "PV")))}
+    if ("pv.ipcw" %in% methods){plot.data <- append(plot.data, list(dplyr::mutate(calib.pv.ipcw[["calib_data_plot"]], "Calibration" = "PV-ipcw")))}
+    if ("pv.binder" %in% methods){plot.data <- append(plot.data, list(dplyr::mutate(calib.pv.binder[["calib_data_plot"]], "Calibration" = "PV-binder")))}
+    if ("ipcw.flex" %in% methods){plot.data <- append(plot.data,  list(dplyr::mutate(calib.ipcw.flex[["calib_data_plot"]], "Calibration" = "IPCW-flex")))}
+    if ("ipcw.x1" %in% methods){plot.data <- append(plot.data, list(dplyr::mutate(calib.ipcw.x1[["calib_data_plot"]], "Calibration" = "IPCW-x1")))}
+    if ("ph" %in% methods){plot.data <- append(plot.data, list(dplyr::mutate(calib.ph[["calib_data_plot"]], "Calibration" = "PH")))}
+    
+    ### rbind into a single dataset
+    plot.data <- do.call("rbind", plot.data) |>
+      as.data.frame() |>
+      dplyr::mutate(iter = iter)
+    
+    ### Append to plot.data.list
+    plot.data.list <- append(plot.data.list, list(plot.data))
+    
+    ###
+    ### Extract ICI, E50 and E90
+    ###
+    
+    ### ICI
+    ### Create empty list
+    ICI <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){ICI <- append(ICI,  list("pv" = calib.pv[["ICI"]]))}
+    if ("pv.ipcw" %in% methods){ICI <- append(ICI, list("pv.ipcw" = calib.pv.ipcw[["ICI"]]))}
+    if ("pv.binder" %in% methods){ICI <- append(ICI, list("pv.binder" = calib.pv.binder[["ICI"]]))}
+    if ("ipcw.flex" %in% methods){ICI <- append(ICI,  list("ipcw.flex" = calib.ipcw.flex[["ICI"]]))}
+    if ("ipcw.x1" %in% methods){ICI <- append(ICI, list("ipcw.x1" = calib.ipcw.x1[["ICI"]]))}
+    if ("ph" %in% methods){ICI <- append(ICI, list("ph" = calib.ph[["ICI"]]))}
+    
+    ### Append to ICI.list
+    ICI <- do.call("c", ICI)
+    ICI.list <- append(ICI.list, list(ICI))
+    
+    ### E50
+    ### Create empty list
+    E50 <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){E50 <- append(E50,  list("pv" = calib.pv[["E50"]]))}
+    if ("pv.ipcw" %in% methods){E50 <- append(E50, list("pv.ipcw" = calib.pv.ipcw[["E50"]]))}
+    if ("pv.binder" %in% methods){E50 <- append(E50, list("pv.binder" = calib.pv.binder[["E50"]]))}
+    if ("ipcw.flex" %in% methods){E50 <- append(E50,  list("ipcw.flex" = calib.ipcw.flex[["E50"]]))}
+    if ("ipcw.x1" %in% methods){E50 <- append(E50, list("ipcw.x1" = calib.ipcw.x1[["E50"]]))}
+    if ("ph" %in% methods){E50 <- append(E50, list("ph" = calib.ph[["E50"]]))}
+    
+    ### Append to E50.list
+    E50 <- do.call("c", E50)
+    E50.list <- append(E50.list, list(E50))
+    
+    ### E90
+    ### Create empty list
+    E90 <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){E90 <- append(E90,  list("pv" = calib.pv[["E90"]]))}
+    if ("pv.ipcw" %in% methods){E90 <- append(E90, list("pv.ipcw" = calib.pv.ipcw[["E90"]]))}
+    if ("pv.binder" %in% methods){E90 <- append(E90, list("pv.binder" = calib.pv.binder[["E90"]]))}
+    if ("ipcw.flex" %in% methods){E90 <- append(E90,  list("ipcw.flex" = calib.ipcw.flex[["E90"]]))}
+    if ("ipcw.x1" %in% methods){E90 <- append(E90, list("ipcw.x1" = calib.ipcw.x1[["E90"]]))}
+    if ("ph" %in% methods){E90 <- append(E90, list("ph" = calib.ph[["E90"]]))}
+    
+    ### Append to E90.list
+    E90 <- do.call("c", E90)
+    E90.list <- append(E90.list, list(E90))
+    
+    ### Calculate calibration-curve error metrics for each method
+    if ("pv.predrisk" %in% methods){bias.pv <- calculate_bias_metrics(calib.pv[["calib_data"]])}
+    if ("pv.ipcw" %in% methods){bias.pv.ipcw <- calculate_bias_metrics(calib.pv.ipcw[["calib_data"]])}
+    if ("pv.binder" %in% methods){bias.pv.binder <- calculate_bias_metrics(calib.pv.binder[["calib_data"]])}
+    if ("ipcw.flex" %in% methods){bias.ipcw.flex <- calculate_bias_metrics(calib.ipcw.flex[["calib_data"]])}
+    if ("ipcw.x1" %in% methods){bias.ipcw.x1 <- calculate_bias_metrics(calib.ipcw.x1[["calib_data"]])}
+    if ("ph" %in% methods){bias.ph <- calculate_bias_metrics(calib.ph[["calib_data"]])}
+    
+    ### ICBI
+    ### Create empty list
+    ICBI <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){ICBI <- append(ICBI, list("pv" = bias.pv[["ICBI"]]))}
+    if ("pv.ipcw" %in% methods){ICBI <- append(ICBI, list("pv.ipcw" = bias.pv.ipcw[["ICBI"]]))}
+    if ("pv.binder" %in% methods){ICBI <- append(ICBI, list("pv.binder" = bias.pv.binder[["ICBI"]]))}
+    if ("ipcw.flex" %in% methods){ICBI <- append(ICBI, list("ipcw.flex" = bias.ipcw.flex[["ICBI"]]))}
+    if ("ipcw.x1" %in% methods){ICBI <- append(ICBI, list("ipcw.x1" = bias.ipcw.x1[["ICBI"]]))}
+    if ("ph" %in% methods){ICBI <- append(ICBI, list("ph" = bias.ph[["ICBI"]]))}
+    
+    ### Append to ICBI.list
+    ICBI <- do.call("c", ICBI)
+    ICBI.list <- append(ICBI.list, list(ICBI))
+    
+    ### CB50
+    ### Create empty list
+    CB50 <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){CB50 <- append(CB50, list("pv" = bias.pv[["CB50"]]))}
+    if ("pv.ipcw" %in% methods){CB50 <- append(CB50, list("pv.ipcw" = bias.pv.ipcw[["CB50"]]))}
+    if ("pv.binder" %in% methods){CB50 <- append(CB50, list("pv.binder" = bias.pv.binder[["CB50"]]))}
+    if ("ipcw.flex" %in% methods){CB50 <- append(CB50, list("ipcw.flex" = bias.ipcw.flex[["CB50"]]))}
+    if ("ipcw.x1" %in% methods){CB50 <- append(CB50, list("ipcw.x1" = bias.ipcw.x1[["CB50"]]))}
+    if ("ph" %in% methods){CB50 <- append(CB50, list("ph" = bias.ph[["CB50"]]))}
+    
+    ### Append to CB50.list
+    CB50 <- do.call("c", CB50)
+    CB50.list <- append(CB50.list, list(CB50))
+    
+    ### CB90
+    ### Create empty list
+    CB90 <- vector("list", 0)
+    
+    ### Add to list
+    if ("pv.predrisk" %in% methods){CB90 <- append(CB90, list("pv" = bias.pv[["CB90"]]))}
+    if ("pv.ipcw" %in% methods){CB90 <- append(CB90, list("pv.ipcw" = bias.pv.ipcw[["CB90"]]))}
+    if ("pv.binder" %in% methods){CB90 <- append(CB90, list("pv.binder" = bias.pv.binder[["CB90"]]))}
+    if ("ipcw.flex" %in% methods){CB90 <- append(CB90, list("ipcw.flex" = bias.ipcw.flex[["CB90"]]))}
+    if ("ipcw.x1" %in% methods){CB90 <- append(CB90, list("ipcw.x1" = bias.ipcw.x1[["CB90"]]))}
+    if ("ph" %in% methods){CB90 <- append(CB90, list("ph" = bias.ph[["CB90"]]))}
+    
+    ### Append to CB90.list
+    CB90 <- do.call("c", CB90)
+    CB90.list <- append(CB90.list, list(CB90))
+    
+  }
   
   ### Create output object
-  output.object <- list("plot" = plot, "plotdata" = plot.data, "ICI" = ICI, "E50" = E50, "E90" = E90)
+  output.object <- list("plotdata" = plot.data.list,
+                        "ICI" = ICI.list,
+                        "E50" = E50.list,
+                        "E90" = E90.list,
+                        "ICBI" = ICBI.list,
+                        "CB50" = CB50.list,
+                        "CB90" = CB90.list)
   
   return(output.object)
-  
-}
-
-
-###
-### General DGM
-###
-simulate_DGM_example <- function(m, 
-                                 cov,
-                                 lambda.y = 1, gamma.y = 1, lambda.cens = 1, gamma.cens = 1,
-                                 b.x1 = 0, b.x2 = 0, b.x3 = 0, b.x2sq = 0, b.x3cu = 0,
-                                 b.cens.x1 = 0, b.cens.x2 = 0, b.cens.x3 = 0, b.cens.x2sq = 0, b.cens.x3cu = 0,
-                                 seed = NULL,
-                                 cens = TRUE){
-  
-  ### set seed
-  if (!is.null(set.seed)){
-    set.seed(seed)
-  }
-  
-  ### Add some non-linear terms
-  cov <- dplyr::mutate(cov, 
-                       x2sq = x2^2,
-                       x3cu = x3^3)
-  
-  ### Simulate event times
-  dat <- simsurv::simsurv(lambdas = lambda.y, 
-                          gammas = gamma.y,
-                          betas = c(x1 = b.x1, x2 = b.x2, x3 = b.x3, x2sq = b.x2sq, x3cu = b.x3cu),
-                          x = cov,
-                          maxt = 100) |>
-    dplyr::rename(time = eventtime)
-  
-  ### Add a censoring time
-  ### Simulate event times
-  if (cens == TRUE){
-    cens.times <- simsurv::simsurv(lambdas = lambda.cens, 
-                                   gammas = gamma.cens,
-                                   betas = c(x1 = b.cens.x1, x2 = b.cens.x2, x3 = b.cens.x3,
-                                             x2sq = b.cens.x2sq, x3cu = b.cens.x3cu),
-                                   x = cov)
-    
-    cens.times <- dplyr::rename(cens.times, cens_time = eventtime) |>
-      dplyr::select(-c(id,status))
-    
-    ### Combine with covariates and cens.times
-    dat <- cbind(dat, cov, cens.times)
-    
-    ### Apply censoring time to the event time data
-    dat <- dplyr::mutate(dat, 
-                         status = dplyr::case_when(cens_time < time ~ 0,
-                                                   TRUE ~ 1),
-                         time = dplyr::case_when(cens_time < time ~ cens_time,
-                                                 TRUE ~ time))
-    
-    ### Create a variable for censored or not censored 
-    ### (if an individual doesn't have an event, they are censored at end of follow up)
-    ### This will be used in the IPCW method
-    dat$cens_time <- dat$time
-    dat$cens_indicator <- 1 - dat$status
-  } else {
-    ### Add cens_time to be same as event time, and always uncensored
-    dat$cens_time <- dat$time
-    dat$cens_indicator <- 0
-    ### Combine with covariates
-    dat <- cbind(dat, cov)
-  }
-  
-  ### Calculate true linear predictor and add to dat (this will be used to calculating true risks in simulation)
-  dat$true.lp <- as.numeric(as.matrix(cov[,1:5]) %*% c(b.x1, b.x2, b.x3, b.x2sq, b.x3cu))
-  
-  return(dat)
   
 }
 

@@ -1,0 +1,57 @@
+---
+title: "Direct comparison figures for Simulations 1 and 2"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  project_dir: "PATH/TO/ROOT"
+---
+
+The plots in the manuscript and first four supplementary material files, have panels designed to show how bias changes across different levels of complexity of the data generating mechanisms, and different prediction models which do or don't include predictors driving the data generating mechanisms, or appropriately model the nonlinear shape of these predictor effects. This means it can be difficult to assess whether the results change as a result of changes to other input settings, as these are presented across different plots. This supplementary data file therefore presents the same data, but compares calibration plots as the input settings change, to the reference settings used in the main manuscript.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+### Read the existing comparison metadata
+report_file <- file.path(params$project_dir, "data/results_comparison_figures_prepared.rds")
+stopifnot(file.exists(report_file))
+report <- readRDS(report_file)
+
+### Point to compressed copies without modifying the saved report
+for (i in seq_along(report$plots)){
+  report$plots[[i]]$file <- sub("^figures/", "figures_compressed/", report$plots[[i]]$file)
+}
+
+### Check that all compressed images exist
+image_files <- vapply(report$plots, function(x) x$file, character(1))
+stopifnot(all(file.exists(file.path(params$project_dir, image_files))))
+```
+
+# Simulation 1
+
+These figures makes comparisons under the O-poly and C-poly data generating mechanisms. These have been chosen as under the random and single linear data generating mechanism, all calibration methods were unbiased. We choose the scenario where most bias was observed, and therefore where we expect changes in the input settings to have most impact. Changes to each of the input settings are compared to the reference settings one at a time.
+
+```{r simulation-1, results='asis'}
+plot_entries <- Filter(function(x) x$simulation == "Simulation 1", report$plots)
+for (entry in plot_entries){
+  cat("\n\n## ", entry$title, "\n\n", sep = "")
+  image_file <- normalizePath(file.path(params$project_dir, entry$file), winslash = "/", mustWork = TRUE)
+  cat("![](<", image_file, ">)\n\n", sep = "")
+}
+```
+
+# Simulation 2
+
+For simulation, we did not have an explicit reference setting, and ran simulations for every combination of the different input settings. In this file, we therefore define a reference setting for comparison. The reference setting uses the nonlinear-and-interactions data generating mechanism, target outcome probability 0.25, target latent censoring probability 0.50, censoring multiplier 0.5, development and validation predictor correlations of 0.1, and validation sample size 10,000. Each comparison changes one input setting while retaining the reference input settings, and all four fitted prediction models are shown.
+
+```{r simulation-2, results='asis'}
+plot_entries <- Filter(function(x) x$simulation == "Simulation 2", report$plots)
+for (entry in plot_entries){
+  cat("\n\n## ", entry$title, "\n\n", sep = "")
+  image_file <- normalizePath(file.path(params$project_dir, entry$file), winslash = "/", mustWork = TRUE)
+  cat("![](<", image_file, ">)\n\n", sep = "")
+}
+```
+
+
